@@ -3,9 +3,11 @@ package com.example.screentranslator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -20,6 +22,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
@@ -37,6 +40,7 @@ class ScreenTranslatorService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var isShowingTranslation = false
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val translator = Translation.getClient(
@@ -45,6 +49,10 @@ class ScreenTranslatorService : Service() {
             .setTargetLanguage(TranslateLanguage.SPANISH)
             .build()
     )
+
+    companion object {
+        const val ACTION_STOP = "com.example.screentranslator.ACTION_STOP"
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,12 +65,32 @@ class ScreenTranslatorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val resultCode = intent?.getIntExtra("resultCode", -1) ?: -1
-        val data = intent?.getParcelableExtra<Intent>("data")
-        if (resultCode != -1 && data != null) {
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra("data", Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra("data")
+        }
+
+        if (resultCode != -1 && data != null && mediaProjection == null) {
             val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection = mpm.getMediaProjection(resultCode, data)
+
+            // Obligatorio en Android 14+ antes de crear VirtualDisplay
+            mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    mainHandler.post { stopSelf() }
+                }
+            }, mainHandler)
+
             setupVirtualDisplay()
+            showToast("Traductor listo. Toca T para traducir o mantenla para cerrar.")
         }
         return START_NOT_STICKY
     }
@@ -70,13 +98,27 @@ class ScreenTranslatorService : Service() {
     private fun startForegroundNotification() {
         val channelId = "translator_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(channelId, "Traductor Pantalla", NotificationManager.IMPORTANCE_LOW)
+            val channel = NotificationChannel(
+                channelId,
+                "Traductor Pantalla",
+                NotificationManager.IMPORTANCE_LOW
+            )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
+
+        val stopIntent = Intent(this, ScreenTranslatorService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this, 0, stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("Traductor activo")
-            .setContentText("Toca la burbuja para traducir")
+            .setContentText("Toca T para traducir • Mantén T o pulsa Cerrar")
             .setSmallIcon(android.R.drawable.ic_menu_search)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cerrar app", stopPendingIntent)
             .build()
         startForeground(1, notification)
     }
@@ -96,7 +138,9 @@ class ScreenTranslatorService : Service() {
     private fun setupFloatingButton() {
         floatingButton = Button(this).apply {
             text = "T"
-            alpha = 0.85f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(220, 30, 30, 30))
+            alpha = 0.9f
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -106,7 +150,7 @@ class ScreenTranslatorService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 50
+            x = 40
             y = 300
         }
 
@@ -115,6 +159,7 @@ class ScreenTranslatorService : Service() {
         var touchX = 0f
         var touchY = 0f
         var moved = false
+        var downTime = 0L
 
         floatingButton.setOnTouchListener { _, event ->
             when (event.action) {
@@ -124,19 +169,28 @@ class ScreenTranslatorService : Service() {
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
+                    downTime = System.currentTimeMillis()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (kotlin.math.abs(dx) > 10 || kotlin.math.abs(dy) > 10) moved = true
+                    if (kotlin.math.abs(dx) > 30 || kotlin.math.abs(dy) > 30) moved = true
                     params.x = initialX + dx
                     params.y = initialY + dy
                     windowManager.updateViewLayout(floatingButton, params)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) toggleTranslation()
+                    val pressDuration = System.currentTimeMillis() - downTime
+                    if (!moved) {
+                        if (pressDuration >= 700L) {
+                            showToast("Traductor cerrado")
+                            stopSelf()
+                        } else {
+                            toggleTranslation()
+                        }
+                    }
                     true
                 }
                 else -> false
@@ -156,7 +210,7 @@ class ScreenTranslatorService : Service() {
             "ScreenCapture",
             width, height, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface, null, null
+            imageReader?.surface, null, mainHandler
         )
     }
 
@@ -168,7 +222,17 @@ class ScreenTranslatorService : Service() {
             return
         }
 
-        val image = imageReader?.acquireLatestImage() ?: return
+        if (imageReader == null) {
+            showToast("Captura no iniciada. Abre la app y pulsa Iniciar.")
+            return
+        }
+
+        val image = imageReader?.acquireLatestImage()
+        if (image == null) {
+            showToast("Mueve un poco la pantalla e intenta de nuevo.")
+            return
+        }
+
         val planes = image.planes
         val buffer = planes[0].buffer
         val pixelStride = planes[0].pixelStride
@@ -184,42 +248,63 @@ class ScreenTranslatorService : Service() {
         image.close()
 
         floatingButton.text = "..."
-        translator.downloadModelIfNeeded().addOnSuccessListener {
-            val inputImage = InputImage.fromBitmap(bitmap, 0)
-            recognizer.process(inputImage).addOnSuccessListener { visionText ->
-                val lines = visionText.textBlocks.flatMap { it.lines }
-                if (lines.isEmpty()) {
-                    floatingButton.text = "T"
-                    return@addOnSuccessListener
-                }
-                val results = mutableListOf<TranslatedBlock>()
-                var pending = lines.size
-                for (line in lines) {
-                    val box = line.boundingBox
-                    if (box == null) {
-                        if (--pending == 0) showResults(results)
-                        continue
+        showToast("Traduciendo...")
+
+        translator.downloadModelIfNeeded()
+            .addOnSuccessListener {
+                val inputImage = InputImage.fromBitmap(bitmap, 0)
+                recognizer.process(inputImage)
+                    .addOnSuccessListener { visionText ->
+                        val lines = visionText.textBlocks.flatMap { it.lines }
+                        if (lines.isEmpty()) {
+                            floatingButton.text = "T"
+                            showToast("No se detectó texto en inglés en pantalla.")
+                            return@addOnSuccessListener
+                        }
+                        val results = mutableListOf<TranslatedBlock>()
+                        var pending = lines.size
+                        for (line in lines) {
+                            val box = line.boundingBox
+                            if (box == null) {
+                                if (--pending == 0) showResults(results)
+                                continue
+                            }
+                            translator.translate(line.text)
+                                .addOnSuccessListener { translated ->
+                                    results.add(TranslatedBlock(box, translated, Color.BLACK))
+                                }
+                                .addOnCompleteListener {
+                                    if (--pending == 0) showResults(results)
+                                }
+                        }
                     }
-                    val sx = box.left.coerceIn(0, bitmap.width - 1)
-                    val sy = box.top.coerceIn(0, bitmap.height - 1)
-                    val bgColor = bitmap.getPixel(sx, sy)
-                    translator.translate(line.text)
-                        .addOnSuccessListener { translated ->
-                            results.add(TranslatedBlock(box, translated, bgColor))
-                        }
-                        .addOnCompleteListener {
-                            if (--pending == 0) showResults(results)
-                        }
-                }
-            }.addOnFailureListener { floatingButton.text = "T" }
-        }.addOnFailureListener { floatingButton.text = "T" }
+                    .addOnFailureListener { e ->
+                        floatingButton.text = "T"
+                        showToast("Error OCR: ${e.message}")
+                    }
+            }
+            .addOnFailureListener { e ->
+                floatingButton.text = "T"
+                showToast("Error descargando idioma (necesitas internet la 1ra vez): ${e.message}")
+            }
     }
 
     private fun showResults(results: List<TranslatedBlock>) {
-        Handler(Looper.getMainLooper()).post {
-            overlayView.updateBlocks(results)
-            isShowingTranslation = true
-            floatingButton.text = "X"
+        mainHandler.post {
+            if (results.isEmpty()) {
+                floatingButton.text = "T"
+                showToast("No hubo texto traducido.")
+            } else {
+                overlayView.updateBlocks(results)
+                isShowingTranslation = true
+                floatingButton.text = "X"
+            }
+        }
+    }
+
+    private fun showToast(msg: String) {
+        mainHandler.post {
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -228,6 +313,8 @@ class ScreenTranslatorService : Service() {
         if (::floatingButton.isInitialized) windowManager.removeView(floatingButton)
         if (::overlayView.isInitialized) windowManager.removeView(overlayView)
         virtualDisplay?.release()
+        imageReader?.close()
         mediaProjection?.stop()
     }
 }
+
