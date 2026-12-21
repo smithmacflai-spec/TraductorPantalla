@@ -21,7 +21,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
@@ -167,7 +166,6 @@ class ScreenTranslatorService : Service() {
             y = 300
         }
 
-        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var initialX = 0
         var initialY = 0
         var touchX = 0f
@@ -189,7 +187,7 @@ class ScreenTranslatorService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop) {
+                    if (kotlin.math.abs(dx) > 40 || kotlin.math.abs(dy) > 40) {
                         moved = true
                         params.x = initialX + dx
                         params.y = initialY + dy
@@ -199,13 +197,12 @@ class ScreenTranslatorService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     val pressDuration = System.currentTimeMillis() - downTime
-                    if (!moved) {
-                        if (pressDuration >= 700L) {
-                            showToast("Traductor cerrado")
-                            stopSelf()
-                        } else {
-                            toggleTranslation()
-                        }
+                    if (pressDuration >= 700L && !moved) {
+                        showToast("Traductor cerrado")
+                        stopSelf()
+                    } else if (!moved) {
+                        showToast("Toque detectado")
+                        toggleTranslation()
                     }
                     true
                 }
